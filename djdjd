@@ -1,0 +1,703 @@
+<?xml version="1.0" encoding="utf-8"?>
+<assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
+  <assemblyIdentity version="1.0.0.0" name="StandoffTool.app"/>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
+    <security>
+      <requestedPrivileges xmlns="urn:schemas-microsoft-com:asm.v3">
+        <requestedExecutionLevel level="requireAdministrator" uiAccess="false" />
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+</assembly>
+using System;
+using System.Windows.Forms;
+
+internal static class Program
+{
+    [STAThread]
+    static void Main()
+    {
+        Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+
+        var reader = new MemoryReader();
+        var scanner = new SignatureScanner(reader);
+        var esp = new EspManager(reader, scanner);
+        var aim = new AimController(reader, esp);
+
+        using (var menu = new MenuForm(esp, aim))
+        {
+            Application.Run(menu);
+        }
+    }
+}using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+
+public sealed class MemoryReader : IDisposable
+{
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool ReadProcessMemory(IntPtr hProc, IntPtr addr, byte[] buf, int size, out IntPtr read);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr h);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MEMORY_BASIC_INFORMATION
+    {
+        public IntPtr BaseAddress;
+        public IntPtr AllocationBase;
+        public uint AllocationProtect;
+        public IntPtr RegionSize;
+        public uint State;
+        public uint Protect;
+        public uint Type;
+    }
+
+    public const uint PROCESS_VM_READ = 0x0010;
+    public const uint PROCESS_QUERY_INFORMATION = 0x0400;
+
+    public const uint MEM_COMMIT = 0x1000;
+    public const uint PAGE_READWRITE = 0x04;
+    public const uint PAGE_EXECUTE_READWRITE = 0x40;
+    public const uint PAGE_EXECUTE_READ = 0x20;
+
+    private IntPtr handle = IntPtr.Zero;
+    private IntPtr moduleBase = IntPtr.Zero;
+
+    public IntPtr Handle => handle;
+    public int Pid { get; private set; } = -1;
+    public IntPtr ModuleBase => moduleBase;
+    public bool IsAttached => handle != IntPtr.Zero;
+
+    public bool Attach(string processName)
+    {
+        var procs = Process.GetProcessesByName(processName);
+        if (procs.Length == 0) return false;
+        return Attach(procs[0].Id);
+    }
+
+    public bool Attach(int processId)
+    {
+        Detach();
+        handle = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, false, processId);
+        if (handle == IntPtr.Zero) return false;
+
+        Pid = processId;
+        try { moduleBase = Process.GetProcessById(processId).MainModule.BaseAddress; }
+        catch { moduleBase = IntPtr.Zero; }
+        return true;
+    }
+
+    public void Detach()
+    {
+        if (handle != IntPtr.Zero) { CloseHandle(handle); handle = IntPtr.Zero; }
+        Pid = -1;
+        moduleBase = IntPtr.Zero;
+    }
+
+    public bool ReadBytes(IntPtr addr, byte[] buffer)
+    {
+        if (handle == IntPtr.Zero) return false;
+        return ReadProcessMemory(handle, addr, buffer, buffer.Length, out _);
+    }
+
+    public int ReadInt(IntPtr addr)
+    {
+        var b = new byte[4];
+        return ReadBytes(addr, b) ? BitConverter.ToInt32(b, 0) : 0;
+    }
+
+    public float ReadFloat(IntPtr addr)
+    {
+        var b = new byte[4];
+        return ReadBytes(addr, b) ? BitConverter.ToSingle(b, 0) : 0f;
+    }
+
+    public long ReadLong(IntPtr addr)
+    {
+        var b = new byte[8];
+        return ReadBytes(addr, b) ? BitConverter.ToInt64(b, 0) : 0L;
+    }
+
+    public IntPtr ReadPtr(IntPtr addr)
+    {
+        var b = new byte[8];
+        return ReadBytes(addr, b) ? (IntPtr)BitConverter.ToInt64(b, 0) : IntPtr.Zero;
+    }
+
+    public void Dispose() => Detach();
+}
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+public sealed class SignatureScanner
+{
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool VirtualQueryEx(IntPtr hProc, IntPtr addr, out MemoryReader.MEMORY_BASIC_INFORMATION mbi, int size);
+
+    private readonly MemoryReader reader;
+    private readonly List<MemoryRegion> regions = new List<MemoryRegion>();
+
+    private struct MemoryRegion
+    {
+        public IntPtr Base;
+        public long Size;
+        public uint Protect;
+    }
+
+    public SignatureScanner(MemoryReader r) { reader = r; }
+
+    public void BuildRegionList()
+    {
+        regions.Clear();
+        if (!reader.IsAttached) return;
+
+        IntPtr addr = reader.ModuleBase;
+        IntPtr max = new IntPtr(0x7FFFFFFF);
+
+        while (addr.ToInt64() < max.ToInt64())
+        {
+            if (!VirtualQueryEx(reader.Handle, addr, out var mbi,
+                    Marshal.SizeOf<MemoryReader.MEMORY_BASIC_INFORMATION>()))
+                break;
+
+            bool readable = mbi.State == MemoryReader.MEM_COMMIT &&
+                ((mbi.Protect & MemoryReader.PAGE_READWRITE) != 0 ||
+                 (mbi.Protect & MemoryReader.PAGE_EXECUTE_READWRITE) != 0 ||
+                 (mbi.Protect & MemoryReader.PAGE_EXECUTE_READ) != 0);
+
+            if (readable)
+            {
+                regions.Add(new MemoryRegion
+                {
+                    Base = mbi.BaseAddress,
+                    Size = mbi.RegionSize.ToInt64(),
+                    Protect = mbi.Protect
+                });
+            }
+
+            long next = mbi.BaseAddress.ToInt64() + mbi.RegionSize.ToInt64();
+            if (next <= addr.ToInt64()) break;
+            addr = new IntPtr(next);
+        }
+    }
+
+    public IntPtr FindPattern(byte[] pattern, string mask)
+    {
+        if (pattern.Length == 0) return IntPtr.Zero;
+
+        foreach (var region in regions)
+        {
+            long size = region.Size;
+            if (size <= 0 || size > 0x10000000) continue;
+
+            byte[] buffer = new byte[size];
+            if (!reader.ReadBytes(region.Base, buffer)) continue;
+
+            for (long i = 0; i <= size - pattern.Length; i++)
+            {
+                bool match = true;
+                for (int j = 0; j < pattern.Length; j++)
+                {
+                    if (mask[j] == 'x' && buffer[i + j] != pattern[j])
+                    {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) return new IntPtr(region.Base.ToInt64() + i);
+            }
+        }
+        return IntPtr.Zero;
+    }
+
+    public IntPtr ResolveRipRelative(IntPtr instructionAddr, int instructionLen, int dispOffset)
+    {
+        byte[] dispBytes = new byte[4];
+        if (!reader.ReadBytes(instructionAddr + dispOffset, dispBytes)) return IntPtr.Zero;
+        int disp = BitConverter.ToInt32(dispBytes, 0);
+        return new IntPtr(instructionAddr.ToInt64() + instructionLen + disp);
+    }
+}
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+
+public struct Vec3
+{
+    public float X, Y, Z;
+    public Vec3(float x, float y, float z) { X = x; Y = y; Z = z; }
+}
+
+public class Entity
+{
+    public IntPtr Address;
+    public Vec3 Position;
+    public float Health;
+    public float Distance;
+    public bool IsEnemy;
+    public Rectangle ScreenBox;
+}
+
+public sealed class EspManager
+{
+    private readonly MemoryReader reader;
+    private readonly SignatureScanner scanner;
+    private readonly List<Entity> entities = new List<Entity>();
+    private readonly object sync = new object();
+
+    public int EntityListOffset = 0x00000000;
+    public int EntityStride = 0x00000000;
+    public int PosOffset = 0x00000000;
+    public int HealthOffset = 0x00000000;
+    public int MaxEntities = 64;
+
+    public string ProcessName = "HD-Player";
+    public IntPtr ViewMatrixAddress = IntPtr.Zero;
+
+    public EspManager(MemoryReader r, SignatureScanner s)
+    {
+        reader = r;
+        scanner = s;
+    }
+
+    public int GetEntityCount()
+    {
+        lock (sync) return entities.Count;
+    }
+
+    public List<Entity> GetEntitiesSnapshot()
+    {
+        lock (sync) return new List<Entity>(entities);
+    }
+
+    public bool TryAttach()
+    {
+        if (!reader.Attach(ProcessName)) return false;
+        scanner.BuildRegionList();
+        return true;
+    }
+
+    public void UpdateEntities()
+    {
+        var result = new List<Entity>();
+        if (!reader.IsAttached) { lock (sync) entities.Clear(); return; }
+
+        IntPtr listPtr = reader.ReadPtr(reader.ModuleBase + EntityListOffset);
+        if (listPtr == IntPtr.Zero) { lock (sync) entities.Clear(); return; }
+
+        for (int i = 0; i < MaxEntities; i++)
+        {
+            IntPtr ent = listPtr + i * EntityStride;
+            if (ent == IntPtr.Zero) continue;
+
+            var e = new Entity { Address = ent };
+            e.Position = new Vec3(
+                reader.ReadFloat(ent + PosOffset + 0),
+                reader.ReadFloat(ent + PosOffset + 4),
+                reader.ReadFloat(ent + PosOffset + 8));
+            e.Health = reader.ReadFloat(ent + HealthOffset);
+
+            if (e.Health <= 0 || (e.Position.X == 0 && e.Position.Y == 0 && e.Position.Z == 0))
+                continue;
+
+            result.Add(e);
+        }
+
+        lock (sync)
+        {
+            entities.Clear();
+            entities.AddRange(result);
+        }
+    }
+
+    public void Draw(Graphics g, Rectangle bounds)
+    {
+        List<Entity> snapshot;
+        lock (sync) snapshot = new List<Entity>(entities);
+        if (snapshot.Count == 0) return;
+
+        using var enemyPen = new Pen(Color.Red, 2);
+        using var allyPen = new Pen(Color.Lime, 2);
+        using var font = new Font("Arial", 8);
+
+        foreach (var e in snapshot)
+        {
+            if (e.ScreenBox.Width <= 0 || e.ScreenBox.Height <= 0) continue;
+
+            var pen = e.IsEnemy ? enemyPen : allyPen;
+            g.DrawRectangle(pen, e.ScreenBox);
+
+            float ratio = Math.Max(0f, Math.Min(1f, e.Health / 100f));
+            g.FillRectangle(Brushes.Red, e.ScreenBox.X, e.ScreenBox.Y - 6, e.ScreenBox.Width, 3);
+            g.FillRectangle(Brushes.Lime, e.ScreenBox.X, e.ScreenBox.Y - 6, (int)(e.ScreenBox.Width * ratio), 3);
+
+            g.DrawString($"{e.Distance:0}m", font, Brushes.White, e.ScreenBox.X, e.ScreenBox.Y - 20);
+        }
+    }
+}
+using System;
+using System.Drawing;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Forms;
+
+public sealed class AimController
+{
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+    [DllImport("user32.dll")]
+    static extern bool GetCursorPos(out POINT p);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct POINT { public int X, Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct MOUSEINPUT
+    {
+        public int dx, dy;
+        public uint mouseData, dwFlags, time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    struct INPUT
+    {
+        [FieldOffset(0)] public uint type;
+        [FieldOffset(8)] public MOUSEINPUT mi;
+    }
+
+    const uint INPUT_MOUSE = 0;
+    const uint MOUSEEVENTF_MOVE = 0x0001;
+
+    private readonly MemoryReader reader;
+    private readonly EspManager esp;
+
+    private Thread aimThread;
+    private volatile bool stopRequested = false;
+    private volatile bool aimEnabled = false;
+
+    public int Smoothing = 8;
+    public int FovRadius = 150;
+
+    public AimController(MemoryReader r, EspManager e) { reader = r; esp = e; }
+
+    public void SetEnabled(bool on) { aimEnabled = on; }
+
+    public void StartAimLoop()
+    {
+        if (aimThread != null && aimThread.IsAlive) return;
+        stopRequested = false;
+        aimThread = new Thread(AimLoop) { IsBackground = true };
+        aimThread.Start();
+    }
+
+    public void StopAimLoop()
+    {
+        stopRequested = true;
+        aimThread?.Join(200);
+        aimThread = null;
+    }
+
+    private void AimLoop()
+    {
+        var rnd = new Random();
+        while (!stopRequested)
+        {
+            try
+            {
+                if (aimEnabled)
+                {
+                    var target = FindNearestTarget();
+                    if (target != null)
+                    {
+                        Point screen = WorldToScreen(target.Position);
+                        if (screen != Point.Empty)
+                        {
+                            GetCursorPos(out var cur);
+                            int dx = (screen.X - cur.X) / Smoothing;
+                            int dy = (screen.Y - cur.Y) / Smoothing;
+
+                            dx += rnd.Next(-1, 2);
+                            dy += rnd.Next(-1, 2);
+
+                            if (dx != 0 || dy != 0)
+                                MoveMouse(dx, dy);
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            Thread.Sleep(10);
+        }
+    }
+
+    private Entity FindNearestTarget()
+    {
+        var list = esp.GetEntitiesSnapshot();
+        if (list.Count == 0) return null;
+
+        int cx = Screen.PrimaryScreen.Bounds.Width / 2;
+        int cy = Screen.PrimaryScreen.Bounds.Height / 2;
+
+        Entity best = null;
+        double bestDist = FovRadius;
+
+        foreach (var e in list)
+        {
+            if (!e.IsEnemy) continue;
+            var s = WorldToScreen(e.Position);
+            if (s == Point.Empty) continue;
+
+            double d = Math.Sqrt(Math.Pow(s.X - cx, 2) + Math.Pow(s.Y - cy, 2));
+            if (d < bestDist) { bestDist = d; best = e; }
+        }
+        return best;
+    }
+
+    private Point WorldToScreen(Vec3 pos)
+    {
+        return Point.Empty;
+    }
+
+    private void MoveMouse(int dx, int dy)
+    {
+        var inp = new INPUT[1];
+        inp[0].type = INPUT_MOUSE;
+        inp[0].mi.dx = dx;
+        inp[0].mi.dy = dy;
+        inp[0].mi.dwFlags = MOUSEEVENTF_MOVE;
+        SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
+    }
+}
+using System;
+using System.Drawing;
+using System.Windows.Forms;
+
+public sealed class EspOverlayForm : Form
+{
+    private readonly EspManager esp;
+    private readonly Timer updateTimer;
+
+    public EspOverlayForm(EspManager espManager)
+    {
+        esp = espManager;
+
+        FormBorderStyle = FormBorderStyle.None;
+        BackColor = Color.Magenta;
+        TransparencyKey = Color.Magenta;
+        TopMost = true;
+        StartPosition = FormStartPosition.Manual;
+        Bounds = Screen.PrimaryScreen.Bounds;
+        ShowInTaskbar = false;
+
+        updateTimer = new Timer { Interval = 16 };
+        updateTimer.Tick += (s, e) => Invalidate();
+        updateTimer.Start();
+
+        Paint += OnPaint;
+
+        FormClosing += (s, e) =>
+        {
+            updateTimer.Stop();
+            updateTimer.Dispose();
+        };
+    }
+
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            var cp = base.CreateParams;
+            cp.ExStyle |= 0x00000020;
+            cp.ExStyle |= 0x00080000;
+            cp.ExStyle |= 0x08000000;
+            cp.ExStyle |= 0x00000080;
+            return cp;
+        }
+    }
+
+    private void OnPaint(object sender, PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
+
+        int cx = ClientRectangle.Width / 2;
+        int cy = ClientRectangle.Height / 2;
+        using (var pen = new Pen(Color.Lime, 1))
+        {
+            g.DrawLine(pen, cx - 8, cy, cx + 8, cy);
+            g.DrawLine(pen, cx, cy - 8, cx, cy + 8);
+        }
+
+        esp.Draw(g, ClientRectangle);
+    }
+}
+using System;
+using System.Drawing;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+public sealed class MenuForm : Form
+{
+    [DllImport("user32.dll")]
+    static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+    [DllImport("user32.dll")]
+    static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+    const int WM_HOTKEY = 0x0312;
+    const int HOTKEY_AIM = 1;
+    const int HOTKEY_ESP = 2;
+    const uint VK_F1 = 0x70;
+    const uint VK_F2 = 0x71;
+
+    private readonly EspManager esp;
+    private readonly AimController aim;
+    private readonly EspOverlayForm overlay;
+
+    private bool aimEnabled = false;
+    private bool espEnabled = true;
+
+    private Button toggleAimBtn;
+    private CheckBox espCheckBox;
+    private Label statusLabel;
+    private Button exitBtn;
+    private readonly Timer statusTimer;
+    private readonly Timer espTimer;
+
+    public MenuForm(EspManager espManager, AimController aimController)
+    {
+        esp = espManager;
+        aim = aimController;
+        overlay = new EspOverlayForm(esp);
+
+        Text = "Standoff 2 Tool";
+        FormBorderStyle = FormBorderStyle.FixedToolWindow;
+        StartPosition = FormStartPosition.Manual;
+        Location = new Point(50, 50);
+        Size = new Size(280, 220);
+        TopMost = true;
+        MaximizeBox = false;
+        BackColor = Color.FromArgb(30, 30, 30);
+        ForeColor = Color.White;
+
+        SetupUI();
+
+        statusTimer = new Timer { Interval = 250 };
+        statusTimer.Tick += (s, e) => UpdateStatus();
+        statusTimer.Start();
+
+        espTimer = new Timer { Interval = 16 };
+        espTimer.Tick += (s, e) => { if (espEnabled) esp.UpdateEntities(); };
+        espTimer.Start();
+    }
+
+    private void SetupUI()
+    {
+        toggleAimBtn = new Button
+        {
+            Text = "Aimbot: OFF",
+            Location = new Point(20, 20),
+            Size = new Size(220, 36),
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Color.FromArgb(50, 50, 50),
+            ForeColor = Color.Gray
+        };
+        toggleAimBtn.Click += (s, e) => ToggleAim();
+        Controls.Add(toggleAimBtn);
+
+        espCheckBox = new CheckBox
+        {
+            Text = "ESP: ON",
+            Location = new Point(20, 70),
+            AutoSize = true,
+            ForeColor = Color.Lime,
+            Checked = true
+        };
+        espCheckBox.CheckedChanged += (s, e) => ToggleEsp(espCheckBox.Checked);
+        Controls.Add(espCheckBox);
+
+        statusLabel = new Label
+        {
+            Text = "Entities: 0",
+            Location = new Point(20, 100),
+            AutoSize = true,
+            ForeColor = Color.Lime
+        };
+        Controls.Add(statusLabel);
+
+        exitBtn = new Button
+        {
+            Text = "Exit",
+            Location = new Point(20, 140),
+            Size = new Size(220, 30),
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Color.FromArgb(80, 30, 30),
+            ForeColor = Color.White
+        };
+        exitBtn.Click += (s, e) => Close();
+        Controls.Add(exitBtn);
+    }
+
+    protected override void OnLoad(EventArgs e)
+    {
+        base.OnLoad(e);
+        esp.TryAttach();
+        overlay.Show();
+        RegisterHotKey(Handle, HOTKEY_AIM, 0, VK_F1);
+        RegisterHotKey(Handle, HOTKEY_ESP, 0, VK_F2);
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        UnregisterHotKey(Handle, HOTKEY_AIM);
+        UnregisterHotKey(Handle, HOTKEY_ESP);
+        statusTimer.Stop(); statusTimer.Dispose();
+        espTimer.Stop(); espTimer.Dispose();
+        overlay.Close();
+        base.OnFormClosing(e);
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WM_HOTKEY)
+        {
+            int id = m.WParam.ToInt32();
+            if (id == HOTKEY_AIM) ToggleAim();
+            else if (id == HOTKEY_ESP) ToggleEsp(!espEnabled);
+        }
+        base.WndProc(ref m);
+    }
+
+    private void ToggleAim()
+    {
+        aimEnabled = !aimEnabled;
+        toggleAimBtn.Text = aimEnabled ? "Aimbot: ON" : "Aimbot: OFF";
+        toggleAimBtn.ForeColor = aimEnabled ? Color.White : Color.Gray;
+        aim.SetEnabled(aimEnabled);
+        if (aimEnabled) aim.StartAimLoop();
+        else aim.StopAimLoop();
+    }
+
+    private void ToggleEsp(bool on)
+    {
+        espEnabled = on;
+        if (espCheckBox.Checked != on) espCheckBox.Checked = on;
+        espCheckBox.Text = espEnabled ? "ESP: ON" : "ESP: OFF";
+        overlay.Visible = true;
+    }
+
+    private void UpdateStatus()
+    {
+        statusLabel.Text = $"Entities: {esp.GetEntityCount()}";
+    }
+}
